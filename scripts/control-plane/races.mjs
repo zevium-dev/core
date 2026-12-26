@@ -139,7 +139,7 @@ function run(args) {
   const result = spawnSync("pnpm", ["exec", "convex", ...args], {
     cwd: fileURLToPath(scratch),
     env,
-    stdio: "inherit",
+    stdio: ["ignore", "inherit", "inherit"],
   });
   assert.equal(result.status, 0, `Convex ${args[0]} failed`);
 }
