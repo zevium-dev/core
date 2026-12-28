@@ -14,8 +14,9 @@ import { isActive } from "./lib/identity";
 import { listing, syncCatalogue } from "./lib/catalogue";
 import { createNotification } from "./lib/notifications";
 import { qualitySnapshotContract } from "./lib/qualityContract";
-export const PROBE_INTERVAL_MS = 300000,
-  PROBE_LEASE_MS = 60000;
+export const PROBE_INTERVAL_MS = 30 * 60 * 1000,
+  PROBE_LEASE_MS = 60000,
+  PROBE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const outcome = v.union(
   ...(
     [
@@ -33,8 +34,8 @@ const median = (values: number[]) =>
   values.length
     ? values.sort((a, b) => a - b)[Math.floor((values.length - 1) / 2)]
     : undefined;
-async function recompute(ctx: MutationCtx, project: Doc<"projects">) {
-  if (!project.latestVersionId) return;
+async function computeSnapshot(ctx: MutationCtx, project: Doc<"projects">) {
+  if (!project.latestVersionId) return null;
   const probes = await ctx.db
     .query("qualityEvents")
     .withIndex("by_version_kind_time", (q) =>
@@ -65,7 +66,7 @@ async function recompute(ctx: MutationCtx, project: Doc<"projects">) {
   );
   const apiEnough = measured.length >= 20,
     probeEnough = health.length >= 3;
-  const snapshot = {
+  return {
     specVersionId: project.latestVersionId,
     reachabilitySampleSize: health.length,
     reachabilityPercent: probeEnough
@@ -98,6 +99,10 @@ async function recompute(ctx: MutationCtx, project: Doc<"projects">) {
       project.publishedAt ?? 0,
     ),
   };
+}
+async function recompute(ctx: MutationCtx, project: Doc<"projects">) {
+  const snapshot = await computeSnapshot(ctx, project);
+  if (!snapshot) return;
   await ctx.db.patch(project._id, {
     quality: { ...project.quality, snapshot },
   });
@@ -290,26 +295,30 @@ export const recordProbeResult = internalMutation({
         lastOutcome: args.outcome,
       });
     const visibility = status === "active" ? p.desiredVisibility : "private";
+    const discoverable =
+      status === "active" &&
+      visibility === "public" &&
+      !p.retirement &&
+      p.endpointCount > 0;
+    const snapshot = await computeSnapshot(ctx, p);
     await ctx.db.patch(p._id, {
       qualityStatus: status,
       visibility,
-      discoverable:
-        status === "active" &&
-        visibility === "public" &&
-        !p.retirement &&
-        p.endpointCount > 0,
+      discoverable,
       revision: p.revision + Number(status !== p.qualityStatus),
       quality: {
         ...p.quality,
+        snapshot: snapshot ?? p.quality.snapshot,
         recoveryPasses: status === "active" ? 0 : passes,
         leaseId: undefined,
         leaseUntil: undefined,
         nextProbeAt: Date.now() + PROBE_INTERVAL_MS,
       },
     });
-    const after = (await ctx.db.get(p._id))!;
-    await syncCatalogue(ctx, p, after);
-    await recompute(ctx, after);
+    if (p.discoverable !== discoverable) {
+      const after = (await ctx.db.get(p._id))!;
+      await syncCatalogue(ctx, p, after);
+    }
     if ((p.qualityStatus === "active") !== (status === "active"))
       await createNotification(ctx, {
         organizationId: p.organizationId,
@@ -323,6 +332,22 @@ export const recordProbeResult = internalMutation({
         refId: `quality:${p._id}:${args.executionId}`,
       });
     return { applied: true };
+  },
+});
+export const pruneOldProbes = internalMutation({
+  args: { cutoff: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const cutoff = args.cutoff ?? Date.now() - PROBE_RETENTION_MS;
+    const rows = await ctx.db
+      .query("qualityEvents")
+      .withIndex("by_kind_time", (q) => q.eq("kind", "probe").lt("at", cutoff))
+      .take(200);
+    for (const row of rows) await ctx.db.delete(row._id);
+    if (rows.length === 200)
+      await ctx.scheduler.runAfter(1000, internal.quality.pruneOldProbes, {
+        cutoff,
+      });
+    return rows.length;
   },
 });
 export const getPublicSnapshot = query({

@@ -126,6 +126,7 @@ export const readTables = {
     ),
   )
     .index("by_execution", ["executionId"])
+    .index("by_kind_time", ["kind", "at"])
     .index("by_project_kind_time", ["projectId", "kind", "at"])
     .index("by_version_kind_time", [
       "projectId",

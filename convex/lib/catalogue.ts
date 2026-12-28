@@ -68,24 +68,34 @@ export async function syncCatalogue(
         updatedAt: Date.now(),
       });
   }
-  const tags = await ctx.db
-    .query("catalogueIndex")
-    .withIndex("by_project", (q) =>
-      q.eq("kind", "tag").eq("projectId", after._id),
-    )
-    .take(32);
-  for (const row of tags) await ctx.db.delete(row._id);
-  if (next.size)
-    for (const tag of after.tags)
-      await ctx.db.insert("catalogueIndex", {
-        kind: "tag",
-        projectId: after._id,
-        tag,
-        discoverable: true,
-        publishedAt: after.publishedAt ?? 0,
-        sortName: after.sortName,
-        minCost: after.minCost ?? 0,
-      });
+  const tagsChanged =
+    before === null ||
+    Boolean(previous.size) !== Boolean(next.size) ||
+    (before.publishedAt ?? 0) !== (after.publishedAt ?? 0) ||
+    before.sortName !== after.sortName ||
+    (before.minCost ?? 0) !== (after.minCost ?? 0) ||
+    before.tags.length !== after.tags.length ||
+    before.tags.some((tag, i) => tag !== after.tags[i]);
+  if (tagsChanged) {
+    const tags = await ctx.db
+      .query("catalogueIndex")
+      .withIndex("by_project", (q) =>
+        q.eq("kind", "tag").eq("projectId", after._id),
+      )
+      .take(32);
+    for (const row of tags) await ctx.db.delete(row._id);
+    if (next.size)
+      for (const tag of after.tags)
+        await ctx.db.insert("catalogueIndex", {
+          kind: "tag",
+          projectId: after._id,
+          tag,
+          discoverable: true,
+          publishedAt: after.publishedAt ?? 0,
+          sortName: after.sortName,
+          minCost: after.minCost ?? 0,
+        });
+  }
 }
 export async function listing(
   ctx: Pick<QueryCtx, "db">,

@@ -23,6 +23,7 @@ import { publicListingRead, searchRead } from "../contracts/read";
 import { createNotification } from "../convex/lib/notifications";
 import { fireWebhookEvent } from "../convex/webhooks";
 import { syncCatalogue } from "../convex/lib/catalogue";
+import { PROBE_INTERVAL_MS, PROBE_RETENTION_MS } from "../convex/quality";
 const rateModules = import.meta.glob(
   "../node_modules/@convex-dev/rate-limiter/dist/component/**/*.js",
 );
@@ -264,7 +265,7 @@ describe("replacement read surfaces", () => {
           })
         ).applied,
       ).toBe(false);
-      vi.advanceTimersByTime(300001);
+      vi.advanceTimersByTime(PROBE_INTERVAL_MS + 1);
     }
     await probe("timeout");
     await probe("timeout");
@@ -964,4 +965,133 @@ it("rate limits connection-test admission before upstream work", async () => {
       projectId: f.project._id,
     }),
   ).rejects.toThrow("Connection test limit reached");
+});
+
+it("avoids rewriting catalogueIndex tag rows on steady-state probes and prunes expired probe rows", async () => {
+  const f = await fixture();
+  await f.admin.mutation(api.projects.update, {
+    projectId: f.project._id,
+    patch: { tags: ["weather", "geo"] },
+  });
+  const tagsBefore = await f.t.run((ctx) =>
+    ctx.db
+      .query("catalogueIndex")
+      .withIndex("by_project", (q) =>
+        q.eq("kind", "tag").eq("projectId", f.project._id),
+      )
+      .collect(),
+  );
+  expect(tagsBefore).toHaveLength(2);
+
+  await f.t.mutation(internal.quality.runDueProbes, {});
+  const leased = (await f.t.run((ctx) => ctx.db.get(f.project._id)))!;
+  await f.t.mutation(internal.quality.recordProbeResult, {
+    targetId: f.project._id,
+    executionId: leased.quality.leaseId!,
+    outcome: "healthy",
+    statusCode: 200,
+    latencyMs: 42,
+  });
+
+  const tagsAfter = await f.t.run((ctx) =>
+    ctx.db
+      .query("catalogueIndex")
+      .withIndex("by_project", (q) =>
+        q.eq("kind", "tag").eq("projectId", f.project._id),
+      )
+      .collect(),
+  );
+  expect(tagsAfter.map((row) => row._id)).toEqual(
+    tagsBefore.map((row) => row._id),
+  );
+
+  // Also ensure direct syncCatalogue skips rewrites when tag-relevant fields are unchanged.
+  const currentProject = (await f.t.run((ctx) => ctx.db.get(f.project._id)))!;
+  await f.t.run((ctx) => syncCatalogue(ctx, currentProject, currentProject));
+  const tagsAfterSync = await f.t.run((ctx) =>
+    ctx.db
+      .query("catalogueIndex")
+      .withIndex("by_project", (q) =>
+        q.eq("kind", "tag").eq("projectId", f.project._id),
+      )
+      .collect(),
+  );
+  expect(tagsAfterSync.map((row) => row._id)).toEqual(
+    tagsBefore.map((row) => row._id),
+  );
+
+  // Seed one old probe, one recent probe, and one old incident; only old probe gets pruned.
+  const oldTime = NOW - PROBE_RETENTION_MS - 10_000;
+  await f.t.run(async (ctx) => {
+    await ctx.db.insert("qualityEvents", {
+      kind: "probe",
+      projectId: f.project._id,
+      specVersionId: currentProject.latestVersionId!,
+      generation: currentProject.publicationGeneration,
+      executionId: "old-probe",
+      at: oldTime,
+      outcome: "healthy",
+      statusCode: 200,
+      latencyMs: 50,
+    });
+    await ctx.db.insert("qualityEvents", {
+      kind: "incident",
+      projectId: f.project._id,
+      specVersionId: currentProject.latestVersionId!,
+      at: oldTime,
+      state: "closed",
+      closedAt: oldTime + 1000,
+      reason: "Old incident",
+      failureCount: 3,
+      recoveryPasses: 3,
+      lastOutcome: "healthy",
+    });
+  });
+
+  const deleted = await f.t.mutation(internal.quality.pruneOldProbes, {});
+  expect(deleted).toBe(1);
+  const remaining = await f.t.run((ctx) =>
+    ctx.db.query("qualityEvents").collect(),
+  );
+  expect(
+    remaining.some((r) => r.kind === "probe" && r.executionId === "old-probe"),
+  ).toBe(false);
+  expect(remaining.some((r) => r.kind === "probe")).toBe(true);
+  expect(remaining.some((r) => r.kind === "incident")).toBe(true);
+});
+
+it("dispatches recovery and hourly maintenance only for queues with due work", async () => {
+  const f = await fixture();
+  expect(await f.t.mutation(internal.maintenance.recoverDue, {})).toEqual([]);
+  expect(
+    await f.t.mutation(internal.maintenance.hourlyMaintenance, {}),
+  ).toEqual([]);
+
+  await f.t.run(async (ctx) => {
+    await ctx.db.insert("specImportLeases", {
+      organizationId: f.one,
+      userId: "u1",
+      leaseId: "expired-lease",
+      expiresAt: NOW - 1000,
+      createdAt: NOW - 60_000,
+    });
+    await ctx.db.insert("webhookDeliveries", {
+      projectId: f.project._id,
+      deliveryId: "del-1",
+      event: "spec.published",
+      payload: "{}",
+      secretVersion: 1,
+      state: "pending",
+      attempts: 0,
+      nextAttemptAt: NOW - 1000,
+      createdAt: NOW - 2000,
+    });
+  });
+
+  expect(await f.t.mutation(internal.maintenance.recoverDue, {})).toEqual([
+    "webhooks:recover",
+  ]);
+  expect(
+    await f.t.mutation(internal.maintenance.hourlyMaintenance, {}),
+  ).toEqual(["specImportLimits:cleanup"]);
 });

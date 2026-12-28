@@ -1,7 +1,7 @@
 # Quality signals
 
-> Status: root cutover implemented; owner activation pending · Updated: 2026-10-11
-> Code: `convex/{quality,qualityProbeAction,publishReadinessAction}.ts`, `convex/lib/webhookTransport.ts`, `tests/probeSafety.test.ts`
+> Status: root cutover implemented; owner activation pending · Updated: 2026-12-28
+> Code: `convex/{quality,qualityProbeAction,publishReadinessAction,maintenance,crons}.ts`, `convex/lib/webhookTransport.ts`, `tests/probeSafety.test.ts`, `tests/readSurfaces.test.ts`
 > Related: [publishing-specs](publishing-specs.md), [listing-lifecycle](listing-lifecycle.md), [catalogue-search](catalogue-search.md), [platform-admin](platform-admin.md), [gateway](gateway.md), [webhooks-notifications](webhooks-notifications.md), [roadmap](../product/roadmap.md)
 
 Listing quality is measured and enforced. Catalogue listings carry evidence-based badges (real-call latency, real-call success rate, declared-health reachability, freshness), publication is gated by a reachable declared health endpoint, and repeated health failures suspend a listing until bounded recovery. Curation and quality gates matter more than raw catalogue size.
@@ -34,7 +34,7 @@ Source: [agent-api-marketplace-landscape](../research/agent-api-marketplace-land
 
 ## Tech
 
-Version/generation/lease-fenced quality work uses bounded probe/call windows, public-IP pinned HTTPS transport and paced fan-out. Three failing probes suspend, three consecutive passes restore desired visibility. Reachability and API success remain distinct with sample floors. Gateway samples refresh on probe completion, up to five minutes; settlement does not contend on project quality writes. Readiness binds exact draft and credential fingerprint.
+Version/generation/lease-fenced quality work uses bounded probe/call windows, public-IP pinned HTTPS transport and paced fan-out. Three failing probes suspend, three consecutive passes restore desired visibility. Reachability and API success remain distinct with sample floors. Scheduled probes run every 30 minutes (`PROBE_INTERVAL_MS = 1_800_000`) and coalesce snapshot updates into a single project patch, skipping `syncCatalogue` when discoverability is unchanged; settlement does not contend on project quality writes. Daily `quality.pruneOldProbes` deletes probe rows older than 7 days (`PROBE_RETENTION_MS`) via `qualityEvents.by_kind_time` while retaining incidents. Readiness binds exact draft and credential fingerprint. Recovery sweeps and periodic maintenance run through unified dispatchers in `convex/maintenance.ts` (15-minute recovery sweep, hourly maintenance) that probe indexed queues before scheduling subsystem mutations.
 
 [Activation gates and configuration](../architecture/convex-activation.md). [PR 1–6 design/review evidence](../architecture/convex-rebuild.md).
 
