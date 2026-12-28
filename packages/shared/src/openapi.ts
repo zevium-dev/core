@@ -363,17 +363,67 @@ export function joinUpstreamUrl(baseUrl: string, requestPath: string): string {
   }
 }
 
+function scalarQueryValue(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return String(value);
+  return null;
+}
+
+function requiredHealthQueryParams(
+  pathItem: OpenApiPathItem,
+  operation: OpenApiOperation,
+): Array<[string, string]> {
+  const rawParams = [
+    ...(Array.isArray(pathItem.parameters) ? pathItem.parameters : []),
+    ...(Array.isArray(operation.parameters) ? operation.parameters : []),
+  ];
+  const byName = new Map<string, Record<string, unknown>>();
+  for (const entry of rawParams) {
+    if (!isRecord(entry)) continue;
+    if (entry.in !== "query" || typeof entry.name !== "string" || !entry.name) {
+      continue;
+    }
+    byName.set(entry.name, entry);
+  }
+  const query: Array<[string, string]> = [];
+  for (const [name, param] of byName) {
+    if (param.required !== true) continue;
+    const schema = isRecord(param.schema) ? param.schema : undefined;
+    const enumFirst =
+      schema && Array.isArray(schema.enum) ? schema.enum[0] : undefined;
+    const value =
+      scalarQueryValue(param.example) ??
+      scalarQueryValue(schema?.example) ??
+      scalarQueryValue(schema?.default) ??
+      scalarQueryValue(enumFirst);
+    if (value !== null) query.push([name, value]);
+  }
+  return query;
+}
+
 export function extractHealthCheckTarget(
   spec: ParsedOpenApiSpec,
 ): HealthCheckTarget | null {
   const base = spec.servers[0]?.url;
   if (base === undefined) return null;
 
-  const matches: Array<{ path: string; method: "GET" | "HEAD" }> = [];
+  const matches: Array<{
+    path: string;
+    method: "GET" | "HEAD";
+    pathItem: OpenApiPathItem;
+    operation: OpenApiOperation;
+  }> = [];
   for (const [path, item] of Object.entries(spec.paths)) {
     for (const method of ["get", "head"] as const) {
-      if (item[method]?.["x-zevium-health-check"] === true) {
-        matches.push({ path, method: method.toUpperCase() as "GET" | "HEAD" });
+      const operation = item[method];
+      if (operation?.["x-zevium-health-check"] === true) {
+        matches.push({
+          path,
+          method: method.toUpperCase() as "GET" | "HEAD",
+          pathItem: item,
+          operation,
+        });
       }
     }
   }
@@ -394,8 +444,21 @@ export function extractHealthCheckTarget(
       "x-zevium-health-check must use a parameter-free absolute path",
     );
   }
+  let url = joinUpstreamUrl(base, match.path);
+  const query = requiredHealthQueryParams(match.pathItem, match.operation);
+  if (query.length > 0) {
+    try {
+      const parsed = new URL(url);
+      for (const [name, value] of query) {
+        parsed.searchParams.set(name, value);
+      }
+      url = parsed.toString();
+    } catch {
+      // Keep joined URL if base is not a valid absolute URL.
+    }
+  }
   return {
-    url: joinUpstreamUrl(base, match.path),
+    url,
     method: match.method,
     path: match.path,
   };

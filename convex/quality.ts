@@ -350,6 +350,46 @@ export const pruneOldProbes = internalMutation({
     return rows.length;
   },
 });
+/** Re-derives materialized probe targets from each published project's immutable spec. */
+export const refreshProbeTargets = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const projects = await ctx.db
+      .query("projects")
+      .withIndex("by_status", (q) => q.eq("status", "published"))
+      .take(200);
+    const updated: string[] = [];
+    const now = Date.now();
+    for (const p of projects) {
+      if (!p.latestVersionId || p.retirement?.state === "retired") continue;
+      const version = await ctx.db.get(p.latestVersionId);
+      if (!version) continue;
+      let target: { url: string; method: "GET" | "HEAD" } | undefined;
+      try {
+        const extracted = extractHealthCheckTarget(parseSpec(version.spec));
+        target = extracted
+          ? { url: extracted.url, method: extracted.method }
+          : undefined;
+      } catch {
+        continue;
+      }
+      const prev = p.quality.probeTarget;
+      if (prev?.url === target?.url && prev?.method === target?.method)
+        continue;
+      await ctx.db.patch(p._id, {
+        quality: {
+          ...p.quality,
+          probeTarget: target,
+          leaseId: undefined,
+          leaseUntil: undefined,
+          nextProbeAt: target ? now : undefined,
+        },
+      });
+      updated.push(p.slug);
+    }
+    return { updated };
+  },
+});
 export const getPublicSnapshot = query({
   args: { projectId: v.id("projects") },
   handler: async (ctx, args) => {

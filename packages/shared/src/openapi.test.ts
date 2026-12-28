@@ -329,6 +329,55 @@ describe("extractHealthCheckTarget", () => {
     });
   });
 
+  it("attaches required query parameter examples for health check operations", () => {
+    const spec = parseSpec(
+      JSON.stringify({
+        servers: [{ url: "https://api.open-meteo.com/v1" }],
+        paths: {
+          "/forecast": {
+            parameters: [
+              {
+                name: "latitude",
+                in: "query",
+                required: true,
+                schema: { type: "number", example: 10 },
+              },
+            ],
+            get: {
+              "x-zevium-health-check": true,
+              "x-zevium-cost": 3,
+              parameters: [
+                {
+                  name: "latitude",
+                  in: "query",
+                  required: true,
+                  schema: { type: "number", example: 52.52 },
+                },
+                {
+                  name: "longitude",
+                  in: "query",
+                  required: true,
+                  schema: { type: "number", default: 13.41 },
+                },
+                {
+                  name: "hourly",
+                  in: "query",
+                  required: false,
+                  schema: { type: "string", example: "temperature_2m" },
+                },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    expect(extractHealthCheckTarget(spec)).toEqual({
+      url: "https://api.open-meteo.com/v1/forecast?latitude=52.52&longitude=13.41",
+      method: "GET",
+      path: "/forecast",
+    });
+  });
+
   it("returns null without opt-in and rejects ambiguous or parameterized targets", () => {
     expect(extractHealthCheckTarget(parseSpec(SAMPLE))).toBeNull();
     expect(() =>
