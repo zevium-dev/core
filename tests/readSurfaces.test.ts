@@ -1095,3 +1095,34 @@ it("dispatches recovery and hourly maintenance only for queues with due work", a
     await f.t.mutation(internal.maintenance.hourlyMaintenance, {}),
   ).toEqual(["specImportLimits:cleanup"]);
 });
+
+it("refreshes materialized probe targets from immutable published specs when extraction changes", async () => {
+  const f = await fixture();
+  const project = (await f.t.run((ctx) => ctx.db.get(f.project._id)))!;
+  const version = (await f.t.run((ctx) =>
+    ctx.db.get(project.latestVersionId!),
+  ))!;
+  const parsed = JSON.parse(version.spec) as {
+    paths: Record<string, { get: Record<string, unknown> }>;
+  };
+  parsed.paths["/health"].get.parameters = [
+    {
+      name: "lat",
+      in: "query",
+      required: true,
+      schema: { type: "number", example: 52.52 },
+    },
+  ];
+  await f.t.run((ctx) =>
+    ctx.db.patch(version._id, { spec: JSON.stringify(parsed) }),
+  );
+  const res = await f.t.mutation(internal.quality.refreshProbeTargets, {});
+  expect(res.updated).toEqual([project.slug]);
+  const after = (await f.t.run((ctx) => ctx.db.get(f.project._id)))!;
+  expect(after.quality.probeTarget?.url).toBe(
+    "https://api.example.com/health?lat=52.52",
+  );
+  expect(
+    (await f.t.mutation(internal.quality.refreshProbeTargets, {})).updated,
+  ).toEqual([]);
+});
