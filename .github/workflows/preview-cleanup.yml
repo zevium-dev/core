@@ -1,7 +1,7 @@
 name: Pull Request Preview Cleanup
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
   workflow_dispatch:
     inputs:
@@ -11,7 +11,13 @@ on:
         type: number
 
 concurrency:
-  group: preview-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: >-
+    ${{ (github.event_name == 'workflow_dispatch' ||
+    (github.actor == 'tnfssc' &&
+    github.event.pull_request.head.repo.full_name == github.repository &&
+    github.event.pull_request.user.login == 'tnfssc')) &&
+    format('preview-{0}', github.event.pull_request.number || inputs.pr_number) ||
+    format('preview-cleanup-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:
@@ -22,7 +28,8 @@ jobs:
     if: >-
       github.actor == 'tnfssc' &&
       (github.event_name == 'workflow_dispatch' ||
-      github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'tnfssc'))
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 2
     permissions:
@@ -36,16 +43,19 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
-            const number = context.eventName === 'pull_request_target'
+            const number = context.eventName === 'pull_request'
               ? context.payload.pull_request.number
               : Number('${{ inputs.pr_number }}')
-            const pr = context.eventName === 'pull_request_target'
+            const pr = context.eventName === 'pull_request'
               ? context.payload.pull_request
               : (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data
             if (pr.state !== 'closed') core.setFailed('Cleanup PR must be closed')
             if (pr.base.ref !== 'develop') core.setFailed('Cleanup PR base must be develop')
             if (pr.head.repo?.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
               core.setFailed('Fork cleanup identity is forbidden')
+            }
+            if (context.eventName === 'pull_request' && pr.user?.login !== 'tnfssc') {
+              core.setFailed('Untrusted PR author cleanup is forbidden')
             }
             core.setOutput('pr_number', String(number))
 
